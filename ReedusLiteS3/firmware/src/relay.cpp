@@ -81,6 +81,19 @@ static bool gateOpen = false, listening = false, gateDebug = false;
 static uint32_t lastSpeech = 0;
 static bool deviceWake = false;  // the relay trusts our wake word (welcome)
 static uint32_t wokeAt = 0;      // our last wake: the relay's echo of it doesn't replay the face
+static bool gateHeld = false;    // keep the gate open for audio that was said a while ago
+static uint32_t gateHeldAt = 0;
+
+// ---------- napping ----------
+// nobody's talked to him for a few minutes: the relay says `nap` and we hang up, so it can go to
+// sleep (Railway bills it by the minute it's up). the name brings the link back; until the relay
+// answers, the mic piles up in audio's deep queue and goes up in one go. `wake_in` seconds later
+// we're back anyway, because something is about to ring or it's time to check in
+static bool napAsked = false, isNapping = false, resuming = false, welcomed = false;
+static uint32_t napAt = 0, napForMs = 0, resumedAt = 0;
+static bool wakeQueued = false;  // the name was heard, the relay hasn't been told yet
+static float queuedScore = 0.0f;
+static uint32_t queuedAt = 0;
 
 static bool voiced(const int16_t* f) {
   uint32_t age;
@@ -140,7 +153,8 @@ static void micUp() {
       continue;
     }
     ws.sendBIN((uint8_t*)frame, sizeof(frame));
-    if (now - lastSpeech > GATE_HOLD_MS) {
+    if (gateHeld && now - gateHeldAt > 6000) gateHeld = false;
+    if (now - lastSpeech > GATE_HOLD_MS && !gateHeld) {
       setGate(false);
       preCount = 0;
     }
@@ -179,6 +193,85 @@ static void onLocalWake(float score) {
   head::onWake();
   sounds::wake();
   Serial.printf("[wake] heard Reedus (%.2f), no relay linked so nobody answers\n", score);
+}
+
+static void startNap() {
+  Serial.printf("[relay] napping: hung up until \"Reedus\"%s\n", napForMs ? " or something's due" : "");
+  isNapping = true;
+  napAt = millis();
+  ws.disconnect();
+  connected = welcomed = false;
+  preCount = 0;
+}
+
+static void endNap(const char* why) {
+  Serial.printf("[relay] nap over (%s), reconnecting\n", why);
+  isNapping = false;
+  resuming = true;
+  resumedAt = millis();
+  ws.setReconnectInterval(NAP_RECONNECT_MS);
+}
+
+// "Reedus" while hung up: react like always, and keep everything said from here on
+static void queueWake(float score) {
+  wakeQueued = true;
+  queuedScore = score;
+  wokeAt = queuedAt = millis();
+  audio::setMicDeep(true);
+  glance::pause();
+  face::wake();
+  face::setState("listening");
+  head::onWake();
+  audio::setDuck(true);
+  sounds::wake();
+}
+
+// the relay is up: the wake, the moment before it, then micUp() sends what piled up
+static void sendQueuedWake() {
+  char b[80];
+  snprintf(b, sizeof(b), "{\"type\":\"wake\",\"score\":%.2f,\"over\":false,\"late_ms\":%u}", queuedScore,
+           (unsigned)(millis() - queuedAt));
+  ws.sendTXT(b);
+  Serial.printf("[relay] awake %u ms after the name\n", (unsigned)(millis() - queuedAt));
+  wakeQueued = false;
+  wokeAt = lastSpeech = gateHeldAt = millis();
+  gateHeld = true;
+  setGate(true);
+  sendPreroll(WAKE_PREROLL_MS);
+  audio::setMicDeep(false);
+}
+
+static void dropQueuedWake() {
+  wakeQueued = false;
+  int16_t frame[FRAME_SAMPLES];
+  while (audio::popMicFrame(frame)) {
+  }
+  audio::setMicDeep(false);
+  audio::setDuck(false);
+  face::setState("idle");
+  face::expr("confused", 3.0f);
+  Serial.println("[relay] the relay didn't come up in time, dropped that question");
+}
+
+// while napping. true = still asleep, nothing else to do
+static bool napUpdate(bool heard, float score, bool up) {
+  float skip;
+  wake::takeNearMiss(&skip);
+  audio::takeTalkover();
+  if (heard && up) {
+    endNap("heard the name");
+    queueWake(score);
+    return false;
+  }
+  if (heard) onLocalWake(score);
+  int16_t frame[FRAME_SAMPLES];
+  while (audio::popMicFrame(frame)) pushPreroll(frame);
+  if (!up) return true;
+  if (!token.length() || (napForMs && millis() - napAt >= napForMs)) {
+    endNap("checking in");
+    return false;
+  }
+  return true;
 }
 
 // the app's wake sensitivity: a cutoff from the relay (welcome / wake_cfg), 0 = this build's
@@ -231,12 +324,18 @@ static void handleText(const char* txt, size_t len) {
   }
   if (!strcmp(t, "state")) {
     const char* s = doc["state"] | "idle";
+    if (wakeQueued) return;  // the hello's "idle", and he's already listening
     face::setState(s);
     head::setState(s);
     audio::setDuck(strcmp(s, "idle") != 0 && strcmp(s, "sleep") != 0);
   } else if (!strcmp(t, "listen")) {
     listening = doc["open"] | false;
-    if (!listening) lastSpeech = 0;  // let the gate close on its own schedule
+    if (listening) gateHeld = false;
+    else lastSpeech = 0;  // let the gate close on its own schedule
+  } else if (!strcmp(t, "nap")) {
+    napForMs = (uint32_t)constrain(doc["wake_in"] | 0, 0, 7 * 86400) * 1000UL;
+    glance::setForecast(doc["wx"].as<JsonObject>());
+    napAsked = true;
   } else if (!strcmp(t, "wake")) {
     if (millis() - wokeAt > 1500) {  // not just the echo of ours: the relay heard the name
       face::wake();
@@ -333,6 +432,10 @@ static void handleText(const char* txt, size_t len) {
                   (unsigned)strlen(doc["text"] | ""));
   } else if (!strcmp(t, "welcome")) {
     proto = doc["proto"] | 1;
+    welcomed = true;
+    resuming = false;
+    ws.setReconnectInterval(3000);
+    glance::clearForecast();
     audio::setVolume(doc["volume"] | DEFAULT_VOLUME);
     face::setBrightness(doc["brightness"] | 100);
     // an older relay says nothing about it, and runs the wake word itself
@@ -360,7 +463,10 @@ static void onEvent(WStype_t type, uint8_t* payload, size_t len) {
       hello["caps"].add("local_ring");
       hello["caps"].add("bulletin");
       if (audio::musicSupported()) hello["caps"].add("music24");
-      if (wake::ready()) hello["caps"].add("wake");  // we can say {"type":"wake"} ourselves
+      if (wake::ready()) {
+        hello["caps"].add("wake");  // we can say {"type":"wake"} ourselves
+        hello["caps"].add("nap");   // ...so we can hang up in between
+      }
       hello["caps"].add("draw");  // drawings / animations from the app (binary kind 3)
       hello["caps"].add("ota");   // firmware updates from the app
       hello["caps"].add("cal");   // hearing calibration from the app
@@ -383,8 +489,8 @@ static void onEvent(WStype_t type, uint8_t* payload, size_t len) {
       }
       lastSentBatt = -2;
       proto = 1;
-      gateOpen = listening = deviceWake = false;
-      preCount = 0;
+      gateOpen = listening = deviceWake = welcomed = napAsked = false;
+      if (!wakeQueued) preCount = 0;
       break;
     }
     case WStype_DISCONNECTED:
@@ -392,11 +498,13 @@ static void onEvent(WStype_t type, uint8_t* payload, size_t len) {
       connected = false;
       pairCode[0] = 0;  // a code only means something while this link is up
       glance::showPair("");
-      gateOpen = listening = deviceWake = false;
+      gateOpen = listening = deviceWake = welcomed = napAsked = false;
       audio::flush();
       audio::musicFlush();
-      audio::setDuck(false);
-      face::setState("idle");
+      if (!wakeQueued) {  // still waking the relay: he's listening, whatever the link does
+        audio::setDuck(false);
+        face::setState("idle");
+      }
       break;
     case WStype_TEXT:
       handleText((const char*)payload, len);
@@ -479,8 +587,21 @@ const char* pairingCode() { return pairCode; }
 void update() {
   float score;
   bool heard = wake::take(&score);  // always drained, so a stale one never fires later
-  if (heard && !connected) onLocalWake(score);
   bool up = WiFi.status() == WL_CONNECTED;
+  if (isNapping) {
+    if (napUpdate(heard, score, up)) return;
+    heard = false;
+  }
+  if (wakeQueued && millis() - queuedAt > NAP_ANSWER_MS) dropQueuedWake();
+  if (resuming && !wakeQueued && millis() - resumedAt > NAP_OFFLINE_MS) {
+    resuming = false;  // it's down, not just waking up: back to trying every few seconds
+    ws.setReconnectInterval(3000);
+  }
+  if (heard && !connected && !wakeQueued) {
+    if (up && resuming) queueWake(score);  // it was only on its way back to check in
+    else onLocalWake(score);
+    heard = false;
+  }
   if (!up) {
     wifiSince = 0;
     connected = false;
@@ -503,6 +624,14 @@ void update() {
   // (face, head, mic upload in between) fell behind his speech in a long reply, so drain
   // what's waiting. an idle call is cheap
   for (int i = 0; i < 8 && connected; i++) ws.loop();
+  if (wakeQueued) {
+    if (!connected || !welcomed) return;  // the mic is piling up until it's ready
+    if (!deviceWake) {
+      dropQueuedWake();
+      return;
+    }
+    sendQueuedWake();
+  }
   if (!connected) {
     // keep the mic queue from backing up while there's nowhere to send it
     int16_t frame[FRAME_SAMPLES];
@@ -517,7 +646,17 @@ void update() {
     }
     return;
   }
-  if (heard && deviceWake) onDeviceWake(score);
+  if (heard && deviceWake) {
+    napAsked = false;  // they crossed on the wire
+    onDeviceWake(score);
+  }
+  if (napAsked) {
+    napAsked = false;
+    if (!listening && !gateOpen && !otaPending && deviceWake) {
+      startNap();
+      return;
+    }
+  }
   bool ringOn;
   const char *ringIdNow, *ringKindNow;
   if (glance::takeRingChange(&ringOn, &ringIdNow, &ringKindNow) && connected) {
@@ -627,6 +766,8 @@ bool wifiUp() { return WiFi.status() == WL_CONNECTED; }
 bool linked() { return connected; }
 bool streaming() { return connected && gateOpen; }
 bool listenOpen() { return listening; }
+bool napping() { return isNapping; }
+bool wakingUp() { return resuming && millis() - resumedAt < NAP_OFFLINE_MS; }
 bool deviceWakeOn() { return connected && deviceWake; }
 void sendJson(const char* json) {
   if (connected) ws.sendTXT(json);

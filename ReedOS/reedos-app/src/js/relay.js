@@ -51,7 +51,24 @@ const Relay = (() => {
     return served;
   }
 
+  /* a page left open in the background hangs up after a minute and comes back when it's looked
+     at again: an open connection keeps the relay awake around the clock */
+  let parked = false, parkT = null;
+  document.addEventListener("visibilitychange", () => {
+    clearTimeout(parkT);
+    if (document.hidden) {
+      parkT = setTimeout(() => {
+        if (!document.hidden || !authed || pending.size) return;
+        parked = true;
+        try { ws.close(); } catch { /* */ }
+      }, 60000);
+    } else if (parked) {
+      connect();
+    }
+  });
+
   function connect() {
+    parked = false;
     if (demo) return Promise.resolve(true);
     if (authed) return Promise.resolve(true);
     if (connecting) return connecting;
@@ -98,7 +115,7 @@ const Relay = (() => {
         pending.clear();
         done(false);
         emit("down", { was });
-        if (was && Store.app.relayToken && !demo) setTimeout(connect, 3000);
+        if (was && Store.app.relayToken && !demo && !parked) setTimeout(connect, 3000);
       };
     });
     return connecting;

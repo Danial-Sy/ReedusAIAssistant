@@ -32,7 +32,10 @@ from reedus_relay import config
 MODEL_NAME = "wespeaker_en_voxceleb_CAM++.onnx"
 MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
              "speaker-recongition-models/wespeaker_en_voxceleb_CAM++.onnx")
-MODEL_SHA256 = "7acd352a0372de23ce49379b02864833b7f3f501b4ea25248fc977389f08e5fc"
+# upstream re-uploaded the file on 2026-12-07 with one more metadata line (feature_normalize_type,
+# which nothing here reads). take that line out and it hashes to the old pin, 7acd352a..., so the
+# weights are the same and saved voiceprints still match
+MODEL_SHA256 = "00eddc01af58afef93d870df1138e41711619b4b7c1c505b48106ee003daa833"
 MODEL_ID = "campp-vox-1"         # stored with each voiceprint: a new model means re-teaching
 
 FRAME = 320                      # 20 ms at 16 kHz

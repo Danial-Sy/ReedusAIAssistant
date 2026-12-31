@@ -11,6 +11,9 @@ bool begin();
 // mic: the net loop drains 20 ms frames (FRAME_SAMPLES int16) from here
 bool popMicFrame(int16_t* out);
 uint32_t micDropped();
+// deep: keep up to NAP_MIC_MS of mic frames, oldest first, instead of the newest half second
+// (the relay is waking up and you're already talking). false: back to normal once it's drained
+void setMicDeep(bool deep);
 
 // the wake word detector's own feed (WAKE_CHANNEL), independent of the relay link
 void startWakeFeed();  // frames are only copied after this

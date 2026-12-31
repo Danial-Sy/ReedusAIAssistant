@@ -37,6 +37,7 @@ class Hub:
     def __init__(self, voice_factory: Optional[Callable] = None, session_kwargs: Optional[dict] = None):
         self.sessions: Dict[str, Session] = {}
         self.pairing: Dict[str, dict] = {}       # 6-digit code -> a Lite waiting to be paired
+        self.apps: Dict[str, int] = {}           # account -> how many apps are open on it
         self._voice_factory = voice_factory
         self.session_kwargs = session_kwargs or {}
         self.started = time.time()
@@ -54,6 +55,9 @@ class Hub:
             except TypeError:                     # a factory that takes no prefs (tests)
                 return self._voice_factory()
         return speech.voice_for(prefs)            # one client per (voice, speed, model)
+
+    def app_open(self, aid: str) -> bool:
+        return self.apps.get(aid, 0) > 0
 
     def account_sessions(self, aid: str):
         return [s for s in list(self.sessions.values()) if s.aid == aid]
@@ -104,6 +108,8 @@ class Hub:
         session = Session(self, ws, dev, acc, hello, self.voice, **self.session_kwargs)
         self.sessions[dev["id"]] = session
         await asyncio.to_thread(accounts.touch, dev["id"])
+        if (dev.get("settings") or {}).get("nap"):
+            await asyncio.to_thread(accounts.set_device_settings, dev["id"], {"nap": False})
         print(f"[relay] {dev['name']} ({acc['name']}) connected, fw {hello.get('fw', '?')}", flush=True)
         await session.welcome()
         sender = asyncio.ensure_future(session.sender())
@@ -211,6 +217,16 @@ class Hub:
             hello["token"] = got["new_token"]      # the browser keeps this one
             token = got["new_token"]
         await ws.send(json.dumps(hello))
+        from reedus_relay import funding
+        funding.watch()             # maybe they're back from paying in another tab
+        aid = acc["id"] if acc else ""
+        self.apps[aid] = self.apps.get(aid, 0) + 1
+        try:
+            await self._app_requests(ws, acc, admin, token)
+        finally:
+            self.apps[aid] -= 1
+
+    async def _app_requests(self, ws, acc: Optional[dict], admin: bool, token: str) -> None:
         async for raw in ws:
             try:
                 req = json.loads(raw)
@@ -924,6 +940,7 @@ class Hub:
         for d in accounts.devices(aid):
             live = self.sessions.get(d["id"])
             devs.append({"id": d["id"], "name": d["name"], "online": live is not None,
+                         "napping": live is None and bool((d["settings"] or {}).get("nap")),
                          "state": live.state if live else None, "settings": d["settings"],
                          "last_seen": d["last_seen"],
                          "battery": (live.info.get("battery") if live else None),

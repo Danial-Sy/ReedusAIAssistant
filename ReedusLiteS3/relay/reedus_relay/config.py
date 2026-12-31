@@ -75,6 +75,10 @@ CONTINUE_S = env_float("RELAY_CONTINUE_S", 2.0)  # "so I was thinking, um…": h
 MAX_UTTERANCE_S = env_float("RELAY_MAX_UTTERANCE_S", 15.0)
 FOLLOW_UP_S = env_float("RELAY_FOLLOW_UP_S", 6.0)            # answer without the wake word
 HISTORY_TURNS = int(env_float("RELAY_HISTORY_TURNS", 12))    # kept in the prompt per session
+# napping: a Lite nobody has talked to for this long hangs up until it hears its name (or
+# something's about to ring), so the relay can sleep on Railway instead of being paid for around
+# the clock. 0 = never: every Lite stays connected
+NAP_S = env_float("RELAY_NAP_S", 180.0)
 # the speech detector (speech.py): silero (default) or energy (loudness only)
 VAD = env("RELAY_VAD", "silero").lower()
 VAD_ON = env_float("RELAY_VAD_ON", 0.5)              # speech probability that starts speech

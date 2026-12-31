@@ -14,6 +14,8 @@ bool wifiUp();
 bool linked();
 bool streaming();     // mic frames are going up right now
 bool listenOpen();    // the relay asked for the mic (a conversation is going)
+bool napping();       // hung up on purpose until the name's heard: not a problem, don't look offline
+bool wakingUp();      // back from a nap, the relay isn't up yet
 bool deviceWakeOn();  // the relay trusts the S3's wake word: the mic waits for "Reedus"
 void sendJson(const char* json);
 const char* serverDesc();

@@ -102,6 +102,37 @@ def current(place: str, unit: str = "F", max_age: float = 600.0) -> Optional[dic
     return out
 
 
+_ICON_LETTER = {"sun": "s", "moon": "m", "partly": "p", "fog": "f", "cloud": "c", "rain": "r",
+                "snow": "n", "storm": "t"}
+
+
+def hours(place: str, unit: str = "F", n: int = 24) -> Optional[dict]:
+    """The next n hours for a Lite that's about to hang up, so its weather card stays right
+    with nobody to ask: {"unit", "skew": seconds already gone of the first hour, "t": [temps],
+    "i": one icon letter per hour (_ICON_LETTER)}."""
+    from reedus_companion.serve.weather import icon_for
+    g = geocode(place)
+    if g is None:
+        return None
+    lat, lon, _ = g
+    unit = "C" if str(unit).upper().startswith("C") else "F"
+    data = _json("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode({
+        "latitude": lat, "longitude": lon, "hourly": "temperature_2m,weather_code,is_day",
+        "forecast_hours": n, "temperature_unit": "celsius" if unit == "C" else "fahrenheit",
+        "timezone": "auto"}))
+    h = (data or {}).get("hourly") or {}
+    try:
+        temps = [int(round(float(t))) for t in h["temperature_2m"][:n]]
+        icons = "".join(_ICON_LETTER.get(icon_for(int(c), bool(d)), "c")
+                        for c, d in zip(h["weather_code"][:n], h["is_day"][:n]))
+        skew = int((time.time() + float((data or {}).get("utc_offset_seconds") or 0)) % 3600)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not temps or len(icons) != len(temps):
+        return None
+    return {"unit": unit, "skew": skew, "t": temps, "i": icons}
+
+
 def spoken(place: str, unit: str = "F") -> str:
     """One line for the brain's prompt, so "what's the weather" needs no web search."""
     w = current(place, unit)

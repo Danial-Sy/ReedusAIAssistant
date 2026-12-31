@@ -50,6 +50,13 @@ static char wUnit[2] = "F", wIcon[8] = "sun";
 // passing cards (music, events, text) and timers still go in front of it. the relay refreshes
 // it every few minutes; hold 0 takes it down (switched off, or the night hours)
 static uint32_t wxUntil = 0;
+// what the relay left for a nap: a temperature and an icon per hour (FC_HIDE = no card then)
+static const int FC_MAX = 24;
+static const int16_t FC_HIDE = -999;
+static int16_t fcTemp[FC_MAX];
+static char fcIcon[FC_MAX];
+static int fcN = 0;
+static uint32_t fcAt = 0, fcSkew = 0, fcEvery = 0, fcFlashAt = 0;
 static char cTitle[44] = "", cAt[8] = "", cArtist[28] = "";
 static int cMins = 0;
 static char desc[64] = "-";
@@ -521,6 +528,59 @@ void localTick(uint32_t now, bool linked) {
 }
 
 bool localRinging() { return localRing; }
+
+static const char* iconName(char c) {
+  switch (c) {
+    case 's': return "sun";
+    case 'm': return "moon";
+    case 'p': return "partly";
+    case 'f': return "fog";
+    case 'r': return "rain";
+    case 'n': return "snow";
+    case 't': return "storm";
+    default: return "cloud";
+  }
+}
+
+void setForecast(JsonObject wx) {
+  fcN = 0;
+  if (wx.isNull()) return;
+  const char* icons = wx["i"] | "";
+  size_t have = strlen(icons);
+  for (JsonVariant v : wx["t"].as<JsonArray>()) {
+    if (fcN >= FC_MAX || (size_t)fcN >= have) break;
+    fcTemp[fcN] = v.isNull() ? FC_HIDE : (int16_t)(v | 0);
+    fcIcon[fcN] = icons[fcN];
+    fcN++;
+  }
+  copy(wUnit, sizeof(wUnit), wx["unit"] | "F");
+  fcSkew = wx["skew"] | 0;
+  fcEvery = (uint32_t)(wx["every"] | 0) * 1000;
+  fcAt = fcFlashAt = millis();
+}
+
+void clearForecast() { fcN = 0; }
+
+void napTick(uint32_t now) {
+  if (!fcN) return;
+  uint32_t hour = (fcSkew + (now - fcAt) / 1000) / 3600;
+  if (hour >= (uint32_t)fcN || fcTemp[hour] == FC_HIDE) {
+    wxUntil = 0;
+    return;
+  }
+  wTemp = fcTemp[hour];
+  copy(wIcon, sizeof(wIcon), iconName(fcIcon[hour]));
+  if (!fcEvery) {
+    wxUntil = now + 60000;  // the standing card; the relay has a minute to take over again
+  } else if (now - fcFlashAt >= fcEvery) {
+    fcFlashAt = now;
+    if (ring || nTimers || (card[0] && now < cardUntil)) return;
+    copy(card, sizeof(card), "weather");
+    cardStart = now;
+    cardDim = false;
+    cardUntil = now + 8000;
+  }
+}
 
 void onMessage(const char* type, JsonDocument& doc) {
   uint32_t now = millis();

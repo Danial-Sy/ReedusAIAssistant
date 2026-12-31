@@ -236,6 +236,7 @@ def start(account: dict, usd: float, return_to: str = "", save_card: bool = Fals
     d.execute("INSERT INTO topups (session_id, account_id, usd, status, credited, kind, save_card, created) "
               "VALUES (%s, %s, %s, 'open', 0, 'checkout', %s, %s)",
               (s["id"], account["id"], usd, 1 if save_card else 0, d.now()))
+    watch()
     return {"url": s["url"], "session": s["id"], "usd": usd}
 
 
@@ -289,6 +290,32 @@ def _remember_card(aid: str, session: dict) -> Optional[dict]:
     b.pop("auto_failed", None)
     _save_billing(aid, b)
     return card
+
+
+WATCH_S = 1800.0        # how long after a checkout starts to keep asking Stripe about it
+_watch_until = 0.0
+
+
+def watch() -> None:
+    """Look for finished payments for a while: a checkout just started, the relay just came
+    up, or someone opened the app. Otherwise reconcile_if_due does nothing, because a query
+    every 30 s around the clock would keep Railway from ever putting the relay to sleep."""
+    global _watch_until
+    _watch_until = time.time() + WATCH_S
+
+
+def reconcile_if_due() -> int:
+    global _watch_until
+    if time.time() >= _watch_until:
+        return 0
+    if not enabled():
+        _watch_until = 0.0
+        return 0
+    n = reconcile()
+    if not db().one("SELECT session_id FROM topups WHERE status = 'open' AND credited = 0 "
+                    "AND kind = 'checkout' LIMIT 1"):
+        _watch_until = 0.0              # nothing left to wait for
+    return n
 
 
 def reconcile() -> int:

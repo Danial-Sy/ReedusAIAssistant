@@ -6,9 +6,9 @@
 #include <Arduino.h>
 
 #ifdef FW_BUILD                    // CI builds add the commit: 0.3.0-s3.<sha>
-#define FW_VERSION "0.3.6-s3." FW_BUILD
+#define FW_VERSION "0.4.0-s3." FW_BUILD
 #else
-#define FW_VERSION "0.3.6-s3"
+#define FW_VERSION "0.4.0-s3"
 #endif
 #define DEVICE_NAME "reedus-lite-s3"
 
@@ -53,6 +53,14 @@
 #define DONE_CHIME 1               // the same notes falling when he stops listening (the relay
                                    // sends chime "done"; the app can turn it off)
 #define CHIME_GAIN 0.20f           // its loudness before the volume setting (jingle.py uses 0.20)
+
+// ---------- napping (relay.cpp): hung up from the relay until the name's heard ----------
+// the relay says `nap` once nobody's talked to him for a few minutes, so it can go to sleep on
+// Railway. "Reedus" reconnects; what you say meanwhile is kept here and sent once it's up
+#define NAP_MIC_MS 15000           // mic audio kept while the relay wakes up (PSRAM)
+#define NAP_ANSWER_MS 25000        // not up by then: give up on that question
+#define NAP_RECONNECT_MS 500       // between tries while waking it (3 s otherwise)
+#define NAP_OFFLINE_MS 30000       // back from a nap and no relay for this long: look offline
 
 // ---------- ringing on its own (glance.cpp localTick) ----------
 #define LOCAL_RING_MAX_MS 60000    // a timer/alarm the relay never rang: ring here for a minute

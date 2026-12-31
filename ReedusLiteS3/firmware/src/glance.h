@@ -37,6 +37,10 @@ bool pause();
 // the ring changed (on or off) since the last call: report it to the relay so the app can
 // show a Stop button. id/kind describe the current ring
 bool takeRingChange(bool* on, const char** id, const char** kind);
+// napping: the forecast the relay left (nap.wx) keeps the weather card right on its own
+void setForecast(JsonObject wx);    // empty = none
+void clearForecast();               // the relay's back and sends the card itself
+void napTick(uint32_t now);         // call every loop while napping
 const char* describe();
 void demo(const char* what);        // serial `glance <clock|weather|event|music|timer|ring|off>`
 

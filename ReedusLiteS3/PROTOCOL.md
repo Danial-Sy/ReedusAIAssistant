@@ -38,6 +38,7 @@ Mic frames are unchanged: 16 kHz mono int16, 20 ms (640 bytes) per binary messag
 | `welcome` | `proto: 3, volume, brightness, account, device, wake` | reply to `hello`. `wake: "device"`: the relay trusts the S3's wake word, so the S3 keeps the mic to itself until it hears the name. `"relay"` (or missing, from an older relay): the S3 uses its speech gate and the relay listens for the name |
 | `listen` | `open` | `true`: a conversation is open, stream every mic frame (the relay is listening for the end of a sentence or a follow-up). `false`: back to the gate |
 | `chime` | `name` | `done`: he stopped listening and went back to idle (played after anything still queued; the app can turn it off). `wake`: the listening chime. Firmware 0.3.4+ |
+| `nap` | `wake_in, wx?` | hang up until the name is heard, or `wake_in` seconds pass (0 = only the name). Only to a Lite whose `caps` has `nap`. See Napping |
 | `bulletin` | `rev, text` | Reedus's notes about this account. Saved to NVS, acknowledged with `bulletin_ack` |
 | `state`, `wake`, `emotion`, `expr`, `flush`, `volume`, `brightness`, `look`, `clock`, `timers`, `glance`, `music` | as v2 | `glance` `card: "weather"` is the idle weather card (turned on in the app) |
 | `draw` | `op: "clear"` | back to his face (drawings arrive as binary kind 3, below) |
@@ -57,6 +58,17 @@ A Lite whose wake word model loaded (`firmware/src/wake.cpp`) puts `wake` in its
 4. When the relay closes `listen`, the gate closes and the S3 goes back to listening on its own.
 
 `RELAY_WAKE=model` (openWakeWord for everyone) and `gate` answer `wake: "relay"`, and so does any relay from before this; the S3 then uses its speech gate, exactly as before. A Lite without the cap gets openWakeWord whatever `RELAY_WAKE` says (unless it's `gate`).
+
+## Napping
+
+Railway bills the relay for every minute it's up, and an open socket keeps it up. So once a Lite with the `nap` cap (firmware 0.4.0+) has been idle for `RELAY_NAP_S` (180 s; 0 turns this off), the relay sends `nap` and the Lite hangs up. With nobody linked, no app open and no payment pending, the relay sends nothing at all (it also closes its idle database connections), and Railway's Serverless setting puts it to sleep.
+
+- It won't nap mid-conversation, while ringing, with a drawing up, during an update, with the app open on that account, or with something due within 5 minutes.
+- `wake_in` brings the Lite back 75 s before the next timer, alarm or reminder. Otherwise it checks in once a day, or every 6 h with the weather card on.
+- `wx` is the forecast for the weather card meanwhile: `{unit, skew, t[], i, every}`, one temperature (`null` = card off that hour) and one icon letter per hour, `skew` seconds into the first.
+- On "Reedus" the Lite reacts at once, reconnects, and keeps up to 15 s of mic audio in PSRAM. After `welcome` it sends `wake` (with `late_ms`), the pre-roll, then all of that audio in order. No relay within 25 s: he looks confused and drops it.
+- Timers and alarms still ring on the Lite if the relay can't be reached.
+- The app shows a napping Lite as asleep (`napping` in `status`), and a browser tab in the background hangs up after a minute.
 
 ## Ringing
 

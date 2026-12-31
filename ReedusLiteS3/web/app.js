@@ -52,7 +52,7 @@ function confirmFirst(btn, ask, fn) {
 
 /* ======================= the relay socket ======================= */
 const Relay = (() => {
-  let ws = null, authed = false, me = null, nextId = 1, retry = null;
+  let ws = null, authed = false, me = null, nextId = 1, retry = null, parked = false, parkT = null;
   const pending = new Map();
   const hooks = { down: [], up: [], lost: [] };
   const url = () => (relayHost === location.host
@@ -64,6 +64,7 @@ const Relay = (() => {
   function open(first) {
     if (ws) { try { ws.close(); } catch { /* */ } }
     clearTimeout(retry);
+    parked = false;
     return new Promise((resolve) => {
       let sock, done = false;
       const finish = (v) => { if (!done) { done = true; resolve(v); } };
@@ -101,6 +102,7 @@ const Relay = (() => {
         pending.clear();
         finish({ error: "can't reach the relay" });
         if (was) {
+          if (parked) return;
           fire("down");
           retry = setTimeout(() => { if (saved.get("rl.token")) connect(); }, 2500);
         }
@@ -130,6 +132,21 @@ const Relay = (() => {
       setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve({ error: "the relay took too long to answer" }); } }, 60000);
     });
   }
+
+  /* a tab left open in the background hangs up after a minute and comes back when you look at
+     it again. an open connection keeps the relay (and your Lite) awake, and that costs money */
+  document.addEventListener("visibilitychange", () => {
+    clearTimeout(parkT);
+    if (document.hidden) {
+      parkT = setTimeout(() => {
+        if (!document.hidden || !authed || pending.size) return;
+        parked = true;
+        try { ws.close(); } catch { /* */ }
+      }, 60000);
+    } else if (parked && saved.get("rl.token")) {
+      connect();
+    }
+  });
 
   function signOut() {
     saved.set("rl.token", "");
@@ -360,6 +377,7 @@ function renderHome() {
 function liteLine(d) {
   const bits = [];
   if (d.online) bits.push(d.state && d.state !== "idle" ? d.state : "online");
+  else if (d.napping) bits.push("asleep, say \"Reedus\" to wake him");
   else bits.push(d.last_seen ? `offline, seen ${ago(d.last_seen)}` : "hasn't connected yet");
   if (d.battery && d.battery.pct != null) bits.push(`battery ${d.battery.pct}%`);
   return bits.join(" · ");
@@ -1964,6 +1982,8 @@ const Ctl = (() => {
     if ($("#ctl").hidden || !dev) return;
     const d = device();
     $("#ctl-offline").hidden = !!(d && d.online);
+    $("#ctl-offline").textContent = d && d.napping
+      ? "He's asleep. Say \"Reedus\" to wake him, and he'll stay up while this is open." : "This Lite is offline.";
     $("#ctl-hush").disabled = !(d && d.online);
     if (tab === "head") renderDial();
     if (tab === "fw") renderFw();

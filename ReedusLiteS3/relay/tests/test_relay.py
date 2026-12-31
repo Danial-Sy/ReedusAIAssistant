@@ -2095,6 +2095,161 @@ async def who_test(url, hub, ask2):
     await lws.close()
 
 
+async def nap_test():
+    """A quiet Lite hangs up so the relay can sleep, and the relay itself goes quiet."""
+    import websockets
+    from reedus_relay import funding, weather as wmod
+    from reedus_relay.db import DB, db
+    print("[23] napping")
+    acc = accounts.create_account("Napper", 5.0)
+    aid = acc["account"]["id"]
+    made = accounts.create_device(aid, "Nap Lite")
+    did, tok = made["device"]["id"], made["token"]
+    hub = Hub(voice_factory=lambda: FakeVoice(), session_kwargs={"stt": fake_stt})
+    server = await serve(hub, "127.0.0.1", 0)
+    url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    real_nap, config.NAP_S = config.NAP_S, 1.0
+
+    async def link(caps):
+        ws = await websockets.connect(url + "/lite")
+        await ws.send(json.dumps({"type": "hello", "proto": 3, "fw": "test", "token": tok, "caps": caps,
+                                  "rate": 16000, "frame_ms": 20, "bulletin_rev": 0}))
+        d = Device(ws)
+        await d.wait_for(lambda: "timers" in d.types())
+        return d, hub.sessions[did]
+
+    def napped(d):
+        return any(e["type"] == "nap" for e in d.events)
+
+    async def hang_up(d):
+        await d.ws.close()
+        for _ in range(60):
+            if did not in hub.sessions:
+                break
+            await asyncio.sleep(0.05)
+
+    d, s = await link(["gate", "wake", "pair"])
+    await asyncio.sleep(2.5)
+    check(not napped(d), "older firmware (no nap cap) is never told to nap")
+    await hang_up(d)
+
+    d, s = await link(["gate", "wake", "pair", "nap"])
+    check(await d.wait_for(lambda: napped(d), 4), "a quiet Lite is told to nap")
+    check(d.last("nap")["wake_in"] == 86400 and "wx" not in d.last("nap"), "nothing due, no weather card: back in a day")
+    app = await websockets.connect(url + "/app")
+    await app.send(json.dumps({"type": "auth", "token": acc["token"]}))
+    await app.recv()
+
+    async def status():
+        await app.send(json.dumps({"id": 9, "action": "status"}))
+        while True:
+            m = json.loads(await app.recv())
+            if m.get("id") == 9:
+                return m["devices"][0]
+    check((await status())["napping"] is False, "still linked: not shown as asleep")
+    await hang_up(d)
+    st = await status()
+    check(st["napping"] and not st["online"], "hung up: the app shows it asleep, not offline")
+
+    d, s = await link(["gate", "wake", "pair", "nap"])
+    check((await status())["napping"] is False and accounts.device(did)["settings"]["nap"] is False, "back: awake again")
+    await asyncio.sleep(2.5)
+    check(not napped(d), "the app is open: it stays linked so the controls work")
+    await app.close()
+    check(await d.wait_for(lambda: napped(d), 9), "the app's closed: now it naps")
+    await hang_up(d)
+
+    # the wake, then everything said while the relay was coming up, in one go
+    d, s = await link(["gate", "wake", "pair", "nap"])
+    SCRIPT[:] = ["what's up"]
+    await d.ws.send(json.dumps({"type": "wake", "score": 0.95, "over": False, "late_ms": 6000}))
+    await d.ws.send(json.dumps({"type": "gate", "open": True}))
+    for f in [VOICED] * 60 + [SILENT] * 120:
+        await d.ws.send(f)
+    check(await d.wait_for(lambda: "speaking" in d.states(), 8), "a question said while it was waking up gets answered")
+    check(not napped(d), "no napping mid-conversation")
+    await d.wait_for(lambda: d.states()[-1:] == ["idle"], 12)
+    await hang_up(d)
+
+    d, s = await link(["gate", "wake", "pair", "nap"])
+    t = s.assist.add_timer(120, "soon")
+    await asyncio.sleep(2.5)
+    check(not napped(d), "a timer about to go off: stays linked")
+    s.assist.cancel([t["id"]])
+    r = s.assist.add_reminder(time.time() + 3600, "laundry")
+    s.nap_next = 0.0
+    check(await d.wait_for(lambda: napped(d), 4), "a reminder in an hour: naps")
+    check(3500 <= d.last("nap")["wake_in"] <= 3600 - 75, "...and is back over a minute before it")
+    s.assist.cancel([r["id"]])
+    await hang_up(d)
+
+    # the forecast that keeps the weather card right meanwhile
+    real_json = wmod._json
+    wmod._json = lambda u: {"results": [{"name": "Blacksburg", "admin1": "Virginia", "latitude": 37.2, "longitude": -80.4}]} \
+        if "geocoding" in u else {"utc_offset_seconds": -18000, "current": {"temperature_2m": 40, "weather_code": 3, "is_day": 1},
+                                  "hourly": {"temperature_2m": [40.4 + i for i in range(24)], "weather_code": [0, 71] * 12,
+                                             "is_day": [1] * 24}}
+    wmod._geo.clear()
+    accounts.set_account_settings(aid, {"glance": {"weather": True, "place": "Blacksburg, VA", "unit": "F", "night": [0, 0]}})
+    d, s = await link(["gate", "wake", "pair", "nap"])
+    await d.wait_for(lambda: napped(d), 5)
+    wx = (d.last("nap") or {}).get("wx") or {}
+    check(wx.get("t", [])[:3] == [40, 41, 42] and wx.get("i", "")[:2] == "sn" and 0 <= wx.get("skew", -1) < 3600
+          and d.last("nap")["wake_in"] == 6 * 3600, "with the weather card on it takes the next hours along")
+    check(len(json.dumps(d.last("nap"))) < 600, "and it's a small message")
+    check(s._wx_night({"night": [23, 7]}, 2) and not s._wx_night({"night": [23, 7]}, 12)
+          and s._wx_night({"night": [1, 5]}, 1) and not s._wx_night({"night": [1, 5]}, 5), "the card's night hours")
+    await hang_up(d)
+    wmod._json = real_json
+    config.NAP_S = real_nap
+
+    print("[24] nothing going on: the relay says nothing to anyone")
+    asked = []
+    real_all = db().all
+    db().all = lambda sql, args=(): (asked.append(sql), real_all(sql, args))[1]
+    os.environ["STRIPE_SECRET_KEY"], had = "sk_test_good", os.environ.get("STRIPE_SECRET_KEY")
+    db().execute("DELETE FROM topups WHERE status = 'open'")
+    funding.watch()
+    funding.reconcile_if_due()
+    n = len(asked)
+    for _ in range(5):
+        funding.reconcile_if_due()
+    check(n > 0 and len(asked) == n, "no payment waiting: one look, then no more database queries")
+    r = funding.start(accounts.account(aid), 10, "")
+    funding.reconcile_if_due()
+    funding.reconcile_if_due()
+    check(len(asked) > n + 2, "a checkout in progress: it keeps looking")
+    STRIPE.pay(r["session"])
+    check(funding.reconcile_if_due() == 1, "and credits it")
+    n = len(asked)
+    funding.reconcile_if_due()
+    check(len(asked) == n, "then stops again")
+    del db().all
+    if had is None:
+        os.environ.pop("STRIPE_SECRET_KEY")
+
+    pg = os.environ.get("RELAY_TEST_PG")
+    if pg:
+        x = DB(pg)
+        x.execute("INSERT INTO secrets (name, value, updated) VALUES ('t', '1', 0) ON CONFLICT DO NOTHING")
+        ths = [threading.Thread(target=lambda: (x.one("SELECT 1 AS a"), time.sleep(1.5), x.one("SELECT 2 AS a"))) for _ in range(4)]
+        [t.start() for t in ths]
+        time.sleep(0.7)
+        slow = {}
+        th = threading.Thread(target=lambda: slow.update(x.one("SELECT 3 AS a, pg_sleep(1)::text AS b")))
+        th.start()
+        time.sleep(0.3)
+        check(x.close_idle(0.0) == 5 and x.close_idle(0.0) == 0, "idle Postgres connections are hung up, a busy one isn't")
+        th.join()
+        [t.join() for t in ths]
+        check(slow.get("a") == 3 and x.one("SELECT 4 AS a")["a"] == 4, "queries reconnect on their own afterwards")
+        x.close_idle(0.0)
+        check(not x._slots, "nothing left open")
+    else:
+        print("  (set RELAY_TEST_PG to a scratch Postgres to test hanging up idle connections)")
+    server.close()
+
+
 def real_model_test():
     """The real speaker model on real speech, when it's here (RELAY_SPK_WAVS: a folder of
     16 kHz mono wavs named <speaker>_<anything>.wav, two or more clips per speaker)."""
@@ -2125,6 +2280,7 @@ def real_model_test():
 
 
 asyncio.run(main())
+asyncio.run(nap_test())
 real_model_test()
 print()
 if _fails:

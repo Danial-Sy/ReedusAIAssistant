@@ -165,6 +165,8 @@ class Session:
         self.speaker_id = ""             # who he last recognized this conversation (voices.py)
         self.enroll: Optional[dict] = None   # teaching him someone's voice (enroll_start)
         self.enroll_ep: Optional[speech.Endpointer] = None
+        self.can_nap = "nap" in (hello.get("caps") or []) and self.device_wake
+        self.nap_next = 0.0              # when to look again at whether to nap
 
         if assistant is None:
             from reedus_relay.assist_store import DbAssistant
@@ -268,6 +270,71 @@ class Session:
                 self.end_conversation()          # one question mode: that conversation's over
             if now >= self.next_glance:
                 await self.glance_round(now)
+            if self.can_nap and now >= self.nap_next:
+                self.nap_next = now + 5.0
+                if self.nap_ok(now):
+                    self.nap_next = now + 60.0       # it hangs up right away; if not, ask again
+                    await self.nap()
+
+    # ---------- napping: hang up until the name's heard, so the relay can sleep ----------
+    NAP_LEAD_S = 75.0         # back this long before something rings (the relay has to boot)
+    NAP_GAP_S = 300.0         # something due sooner than this isn't worth hanging up for
+    NAP_CHECK_S = 24 * 3600.0     # check in at least this often (the clock, his notes)
+    NAP_CHECK_WX_S = 6 * 3600.0   # ...and this often with the weather card on (a fresh forecast)
+
+    def next_due(self) -> Optional[float]:
+        """Seconds until the next timer, alarm or reminder goes off."""
+        left = [self.assist.left(i) for i in self.assist.active() if i.get("state") == "active"]
+        return min(left) if left else None
+
+    def nap_ok(self, now: float) -> bool:
+        if config.NAP_S <= 0 or self.mode != IDLE or self.state != "idle" or self.enroll:
+            return False
+        if now - self.idle_since < config.NAP_S or now < self.art_until or self.rest_until:
+            return False
+        if self.is_ringing() or self.hub.app_open(self.aid):
+            return False                         # with the app open its controls should work
+        if (self.info.get("ota") or {}).get("state") in ("sent", "downloading"):
+            return False
+        due = self.next_due()
+        return due is None or due > self.NAP_GAP_S
+
+    async def nap(self) -> None:
+        g = self.glance_settings()
+        wx = None
+        if g.get("weather") and (g.get("place") or "").strip():
+            from reedus_relay import weather
+            try:
+                wx = await asyncio.to_thread(weather.hours, g["place"], g.get("unit") or "F")
+            except Exception as e:                               # noqa: BLE001
+                print(f"[relay] forecast for the nap failed: {type(e).__name__}: {e}", flush=True)
+        if not self.nap_ok(time.monotonic()):
+            return                               # someone started talking meanwhile
+        back = self.NAP_CHECK_WX_S if wx else self.NAP_CHECK_S
+        due = self.next_due()
+        if due is not None:
+            back = min(back, due - self.NAP_LEAD_S)
+        msg = {"type": "nap", "wake_in": int(back)}
+        if wx:
+            hour = time.localtime().tm_hour
+            wx["t"] = [None if self._wx_night(g, (hour + k) % 24) else t for k, t in enumerate(wx["t"])]
+            try:
+                wx["every"] = max(0, int(float(g.get("every") or 0)))
+            except (TypeError, ValueError):
+                wx["every"] = 0
+            msg["wx"] = wx
+        await asyncio.to_thread(accounts.set_device_settings, self.did, {"nap": True})
+        self.send(msg)
+        print(f"[relay] {self.device.get('name')}: quiet for a while, napping until his name "
+              f"(back on his own in {int(back) // 60} min)", flush=True)
+
+    @staticmethod
+    def _wx_night(g: dict, h: int) -> bool:
+        """The hours the weather card stays off."""
+        quiet = g.get("night") if isinstance(g.get("night"), list) else [23, 7]
+        if len(quiet) != 2:
+            return False
+        return (h >= quiet[0] or h < quiet[1]) if quiet[0] > quiet[1] else quiet[0] <= h < quiet[1]
 
     def glance_settings(self) -> dict:
         return ((self.account or {}).get("settings") or {}).get("glance") or {}
@@ -289,10 +356,7 @@ class Session:
         self.next_glance = now + 5.0
         g = self.glance_settings()
         want = bool(g.get("weather")) and bool((g.get("place") or "").strip())
-        quiet = g.get("night") if isinstance(g.get("night"), list) else [23, 7]
-        h = time.localtime().tm_hour
-        if want and len(quiet) == 2 and (h >= quiet[0] or h < quiet[1] if quiet[0] > quiet[1]
-                                         else quiet[0] <= h < quiet[1]):
+        if want and self._wx_night(g, time.localtime().tm_hour):
             want = False
         try:
             every = float(g.get("every") or 0)

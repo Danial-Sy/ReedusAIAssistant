@@ -80,18 +80,37 @@ async def _run() -> None:
     # the voice recognition model, loaded now so the first turn doesn't wait for it
     from reedus_relay import voiceprint
     asyncio.ensure_future(asyncio.to_thread(voiceprint.available))
+    asyncio.ensure_future(asyncio.to_thread(_preload))
     await server.serve_forever()
 
 
 async def _reconcile_forever() -> None:
-    """Credit Stripe payments whose payer never came back to the page."""
+    """Credit Stripe payments whose payer never came back to the page, and hang up database
+    connections nobody's using. Both stay silent when nothing's going on: Railway puts the
+    relay to sleep (and stops charging for it) after a few minutes with no outbound traffic."""
     from reedus_relay import funding
+    from reedus_relay.db import db
+    funding.watch()
     while True:
         await asyncio.sleep(30)
         try:
-            await asyncio.to_thread(funding.reconcile)
+            await asyncio.to_thread(funding.reconcile_if_due)
         except Exception as e:                                   # noqa: BLE001
             print(f"[relay] top-up reconcile failed: {type(e).__name__}: {e}", flush=True)
+        try:
+            await asyncio.to_thread(db().close_idle)
+        except Exception as e:                                   # noqa: BLE001
+            print(f"[relay] closing idle connections failed: {type(e).__name__}: {e}", flush=True)
+
+
+def _preload() -> None:
+    """Import the slow SDKs now. A relay that was asleep is usually up because someone just
+    said "Reedus", and they shouldn't also wait for these."""
+    try:
+        from google import genai  # noqa: F401
+        import anthropic  # noqa: F401
+    except Exception:                                            # noqa: BLE001
+        pass
 
 
 if __name__ == "__main__":

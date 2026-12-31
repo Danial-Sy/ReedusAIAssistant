@@ -107,12 +107,32 @@ PG_EXTRA = [
 ]
 
 
+class _Slot:
+    """One thread's Postgres connection. The lock is held while a query runs, so close_idle
+    never hangs up in the middle of one."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.conn = None
+        self.used = time.monotonic()
+
+    def hang_up(self) -> None:
+        conn, self.conn = self.conn, None
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
 class DB:
     def __init__(self, url: str = ""):
         self.url = url or config.DATABASE_URL
         self.pg = self.url.startswith(("postgres://", "postgresql://"))
         self._lock = threading.RLock()
         self._local = threading.local()
+        self._slots: set = set()                 # every thread's open Postgres connection
+        self._slots_lock = threading.Lock()
         if not self.pg:
             path = self.url.removeprefix("sqlite:///") if self.url else \
                 str(config.DATA / "relay.sqlite")
@@ -127,14 +147,47 @@ class DB:
         self.migrate()
 
     # ---------- connections ----------
-    def _pg(self):
-        conn = getattr(self._local, "conn", None)
-        if conn is None or conn.closed:
-            import psycopg
-            from psycopg.rows import dict_row
-            conn = psycopg.connect(self.url, autocommit=True, row_factory=dict_row)
-            self._local.conn = conn
-        return conn
+    IDLE_CLOSE_S = 45.0
+
+    def _slot(self) -> "_Slot":
+        slot = getattr(self._local, "slot", None)
+        if slot is None:
+            slot = self._local.slot = _Slot()
+        return slot
+
+    def _connect(self):
+        import psycopg
+        from psycopg.rows import dict_row
+        return psycopg.connect(self.url, autocommit=True, row_factory=dict_row)
+
+    def _pg(self, slot: "_Slot"):
+        """This thread's connection, opened if need be. Call with slot.lock held."""
+        if slot.conn is None or slot.conn.closed:
+            slot.conn = self._connect()
+            with self._slots_lock:
+                self._slots.add(slot)
+        return slot.conn
+
+    def close_idle(self, idle_s: Optional[float] = None) -> int:
+        """Hang up connections unused for idle_s. An open one counts as activity to Railway, so
+        the relay would never sleep. The next query on that thread just opens a new one."""
+        cutoff = time.monotonic() - (self.IDLE_CLOSE_S if idle_s is None else idle_s)
+        with self._slots_lock:
+            slots = list(self._slots)
+        n = 0
+        for slot in slots:
+            if not slot.lock.acquire(blocking=False):
+                continue                          # mid-query
+            try:
+                if slot.used > cutoff:
+                    continue
+                slot.hang_up()
+                with self._slots_lock:
+                    self._slots.discard(slot)
+                n += 1
+            finally:
+                slot.lock.release()
+        return n
 
     def _sql(self, sql: str) -> str:
         if self.pg:
@@ -149,20 +202,18 @@ class DB:
         (Postgres restarted, or an idle connection was dropped), reconnect once and retry.
         a long-idle thread like a timer's clock is exactly the one that finds it dead."""
         import psycopg
-        for attempt in (0, 1):
-            try:
-                with self._pg().cursor() as cur:
-                    return fn(cur)
-            except (psycopg.OperationalError, psycopg.InterfaceError):
-                conn = getattr(self._local, "conn", None)
-                self._local.conn = None
+        slot = self._slot()
+        with slot.lock:
+            for attempt in (0, 1):
                 try:
-                    if conn is not None:
-                        conn.close()
-                except Exception:                                # noqa: BLE001
-                    pass
-                if attempt:
-                    raise
+                    with self._pg(slot).cursor() as cur:
+                        return fn(cur)
+                except (psycopg.OperationalError, psycopg.InterfaceError):
+                    slot.hang_up()
+                    if attempt:
+                        raise
+                finally:
+                    slot.used = time.monotonic()
 
     def execute(self, sql: str, args: Sequence[Any] = ()) -> int:
         if self.pg:

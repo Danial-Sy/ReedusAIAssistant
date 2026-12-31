@@ -141,7 +141,7 @@ static void command(String c) {
     help();
   } else if (c == "info") {
     Serial.printf("fw %s  wifi %s  relay %s (%s)  mic %s%s\n", FW_VERSION,
-                  relay::wifiUp() ? "up" : "down", relay::linked() ? "linked" : "down",
+                  relay::wifiUp() ? "up" : "down", relay::linked() ? "linked" : relay::napping() ? "napping" : "down",
                   relay::serverDesc(), relay::streaming() ? "streaming" : "gated",
                   relay::listenOpen() ? " (conversation open)" : "");
     if (relay::paired()) Serial.println("paired: yes");
@@ -263,7 +263,8 @@ void loop() {
   battery::update();
   glance::localTick(now, relay::linked());
   ringTone(now);
-  face::setOnline(relay::wifiUp(), relay::linked());
+  if (relay::napping()) glance::napTick(now);
+  face::setOnline(relay::wifiUp(), relay::linked() || relay::napping() || relay::wakingUp());
   face::setBattery(battery::percent());
   face::update();
   audio::bargeReport();

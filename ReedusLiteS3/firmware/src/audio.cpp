@@ -55,6 +55,9 @@ static const float FIR[NTAPS] = {
 
 static QueueHandle_t micQ;
 static volatile uint32_t micDrops = 0;
+static const int MIC_SLACK = 25;          // 0.5 s: enough for a wifi hiccup
+static int micRoom = MIC_SLACK;           // what micQ can really hold
+static volatile bool micDeep = false, micDraining = false;
 // the wake word's own copy of the mic (WAKE_CHANNEL), made once wake.cpp asks for it
 static QueueHandle_t wakeQ = nullptr;
 static volatile uint32_t wakeDrops = 0;
@@ -255,6 +258,23 @@ static void sendNewest(QueueHandle_t q, const MicFrame* f, volatile uint32_t* dr
   }
 }
 
+// the relay's mic queue. normally the newest half second; deep (setMicDeep), everything since
+// the name until it's full
+static void sendMic(const MicFrame* f) {
+  int waiting = (int)uxQueueMessagesWaiting(micQ);
+  if (micDraining && waiting < MIC_SLACK) micDraining = false;
+  if (micDeep || micDraining) {
+    if (xQueueSend(micQ, f, 0) != pdTRUE) micDrops++;  // full: the start of the question matters
+    return;
+  }
+  if (waiting >= MIC_SLACK) {
+    MicFrame old;
+    xQueueReceive(micQ, &old, 0);
+    micDrops++;
+  }
+  xQueueSend(micQ, f, 0);
+}
+
 static void talkoverCheck(float mic) {
   uint32_t now = millis();
   if (!(isPlaying || now - lastOutAt < 300)) {  // only while he talks (and his echo's tail)
@@ -308,7 +328,7 @@ static void audioTask(void*) {
         micLvlDb = db > micLvlDb ? db : micLvlDb + 0.07f * (db - micLvlDb);
         talkoverCheck(db);
       }
-      sendNewest(micQ, &f, &micDrops);  // net is behind: keep the newest audio
+      sendMic(&f);
       if (wakeQ) {
 #if WAKE_CHANNEL != MIC_CHANNEL
         static MicFrame w;
@@ -381,7 +401,15 @@ bool begin() {
   memset(wakeHist, 0, sizeof(wakeHist));
 #endif
   memset(spkHist, 0, sizeof(spkHist));
-  micQ = xQueueCreate(25, sizeof(MicFrame));  // 0.5 s of slack for a wifi hiccup
+  static StaticQueue_t micQMem;
+  const int deep = NAP_MIC_MS / 20;
+  uint8_t* store = (uint8_t*)heap_caps_malloc(deep * sizeof(MicFrame), MALLOC_CAP_SPIRAM);
+  if (store) {
+    micQ = xQueueCreateStatic(deep, sizeof(MicFrame), store, &micQMem);
+    micRoom = deep;
+  } else {
+    micQ = xQueueCreate(MIC_SLACK, sizeof(MicFrame));
+  }
   setVolume(DEFAULT_VOLUME);
 
   i2s_config_t cfg = {};
@@ -422,6 +450,15 @@ bool popMicFrame(int16_t* out) {
 }
 
 uint32_t micDropped() { return micDrops; }
+
+void setMicDeep(bool deep) {
+  if (deep) {
+    micDeep = micRoom > MIC_SLACK;
+  } else if (micDeep) {
+    micDraining = true;
+    micDeep = false;
+  }
+}
 
 void startWakeFeed() {
   if (!wakeQ) wakeQ = xQueueCreate(10, sizeof(MicFrame));  // 200 ms
